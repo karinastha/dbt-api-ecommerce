@@ -1,9 +1,21 @@
+{{
+    config(
+        materialized='incremental',
+        unique_key='product_id',
+        on_schema_change='fail'
+    )
+}}
+
 WITH source AS (
     SELECT * FROM {{ source('ecommerce_raw', 'products') }}
+    {% if is_incremental() %}
+        WHERE loaded_at > (SELECT COALESCE(MAX(loaded_at), '1900-01-01'::timestamp) FROM {{ this }})
+    {% endif %}
 ),
 
 json_extraction AS (
     SELECT
+        id,
         data->>'product_id' as product_id,
         data->>'product_category_name' as product_category_name,
         data->>'product_category_name_english' as product_category_name_english,
@@ -12,8 +24,16 @@ json_extraction AS (
         data->>'product_weight_g' as product_weight_g,
         data->>'product_length_cm' as product_length_cm,
         data->>'product_height_cm' as product_height_cm,
-        data->>'product_width_cm' as product_width_cm
+        data->>'product_width_cm' as product_width_cm,
+        loaded_at
     FROM source
+),
+
+-- CRITICAL: Filter out invalid records (they go to invalid_products model)
+validated AS (
+    SELECT *
+    FROM json_extraction
+    WHERE {{ validate_not_null('product_id') }}
 )
 
 SELECT
@@ -36,11 +56,12 @@ SELECT
         ELSE INITCAP(REPLACE(TRIM(product_category_name_english), '_', ' '))
     END AS category_name_en,
     
-    -- Fix: Explicitly handle 'NaN' before casting to Numeric/Integer
-    ROUND(CAST(NULLIF(NULLIF(product_description_length, ''), 'NaN') AS NUMERIC),0) AS product_description_length,
-    CAST(NULLIF(NULLIF(product_photos_qty, ''), 'NaN') AS NUMERIC)::INTEGER AS photos_qty,
-    CAST(NULLIF(NULLIF(product_weight_g, ''), 'NaN') AS NUMERIC) AS weight_g,
-    CAST(NULLIF(NULLIF(product_length_cm, ''), 'NaN') AS NUMERIC) AS length_cm,
-    CAST(NULLIF(NULLIF(product_height_cm, ''), 'NaN') AS NUMERIC) AS height_cm,
-    CAST(NULLIF(NULLIF(product_width_cm, ''), 'NaN') AS NUMERIC) AS width_cm
-FROM json_extraction
+    -- Use safe casting macros
+    ROUND({{ safe_cast_numeric('product_description_length') }}, 0) AS product_description_length,
+    {{ safe_cast_integer('product_photos_qty') }} AS photos_qty,
+    {{ safe_cast_numeric('product_weight_g') }} AS weight_g,
+    {{ safe_cast_numeric('product_length_cm') }} AS length_cm,
+    {{ safe_cast_numeric('product_height_cm') }} AS height_cm,
+    {{ safe_cast_numeric('product_width_cm') }} AS width_cm,
+    loaded_at
+FROM validated

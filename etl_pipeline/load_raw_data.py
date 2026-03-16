@@ -1,135 +1,221 @@
 import json
-import pandas as pd
 import os
-from sqlalchemy import create_engine, text
-from sqlalchemy.orm import sessionmaker, Session
-from dotenv import load_dotenv
+import logging
 import io
+import csv
+from datetime import datetime
+from dotenv import load_dotenv
+from sqlalchemy import create_engine, text, inspect
+from pydantic import ValidationError
+
+# Import schemas
+from schemas.raw import (
+    Customer, Order, Product, Seller, 
+    OrderReview, OrderPayment, OrderItem, CONFIG_MAP
+)
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
 
 load_dotenv()
+
+# Database Config
 DB_USER = os.getenv("DB_USER")
 DB_PASSWORD = os.getenv("DB_PASSWORD")
 DB_HOST = os.getenv("DB_HOST")
 DB_PORT = os.getenv("DB_PORT")
 DB_NAME = os.getenv("DB_NAME")
-
-if not all([DB_USER, DB_PASSWORD, DB_NAME]):
-    raise EnvironmentError("Missing one or more database environment variables.")
-
-def _build_connection_url() -> str:
-    return f"postgresql://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
-
-engine = create_engine(_build_connection_url(), echo=False, pool_pre_ping=True)
-SessionLocal = sessionmaker(bind=engine)
+SCHEMA = "raw"
+INVALID_TABLE = "invalid_records"
 
 def get_engine():
-    """Get the database engine instance."""
-    return engine
+    url = f"postgresql+psycopg2://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
+    return create_engine(url)
 
-# 2. Configuration
-SCHEMA_NAME = 'raw'
-
-# PATH LOGIC: 
-# Get the directory where this script is located (e.g., /project/etl)
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-# Go up one level to root, then down into data/raw
-DATA_DIR = os.path.join(SCRIPT_DIR, '..', 'data', 'raw')
-
-# Normalize the path to remove the '..'
-DATA_DIR = os.path.normpath(DATA_DIR)
-
-print(f"Looking for data in: {DATA_DIR}")
-
-# MAPPING CONFIGURATION
-files_to_load = {
-    'customers.json': 'customers',
-    'orders.json': 'orders',
-    'products.json': 'products',
-    'sellers.json': 'sellers',
-    'orders_items.json': 'order_items',       
-    'orders_payments.json': 'order_payments', 
-    'orders_reviews.json': 'order_reviews'    
-}
-
-def create_schema_if_not_exists(engine, schema):
-    """Creates the schema in Postgres if it doesn't exist."""
-    with engine.connect() as connection:
-        connection.execute(text(f"CREATE SCHEMA IF NOT EXISTS {schema};"))
-        connection.commit()
-
-
-def clean_text_columns(df):
-    """Clean newlines/tabs from string columns to prevent COPY errors"""
-    object_cols = df.select_dtypes(include=['object']).columns
-    for col in object_cols:
-        df[col] = df[col].astype(str).str.replace(r'[\n\r\t]', ' ', regex=True)
-    return df
-
-def fast_load_to_postgres(df, table_name, engine, schema='raw'):
-    df = clean_text_columns(df)
+def prepare_tables(engine, target_table):
+    """
+    Prepares both the Target Table and the centralized Invalid Table.
+    """
+    inspector = inspect(engine)
     
-    # Create Table
-    df.head(0).to_sql(table_name, engine, schema=schema, if_exists='replace', index=False)
+    with engine.begin() as conn:
+        conn.execute(text(f"CREATE SCHEMA IF NOT EXISTS {SCHEMA}"))
+
+    # 1. Setup Target Table (Truncate if exists, Create if not)
+    if inspector.has_table(target_table, schema=SCHEMA):
+        # Check if schema is correct (simple check)
+        columns = [col['name'] for col in inspector.get_columns(target_table, schema=SCHEMA)]
+        if 'data' in columns:
+            with engine.begin() as conn:
+                conn.execute(text(f"TRUNCATE TABLE {SCHEMA}.{target_table}"))
+        else:
+            with engine.begin() as conn:
+                conn.execute(text(f"DROP TABLE {SCHEMA}.{target_table} CASCADE"))
+                # Re-create below
     
-    # Stream Data
-    conn = engine.raw_connection()
-    cur = conn.cursor()
+    if not inspector.has_table(target_table, schema=SCHEMA):
+        create_target_ddl = f"""
+        CREATE TABLE {SCHEMA}.{target_table} (
+            id SERIAL PRIMARY KEY,
+            data JSONB,
+            _loaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        """
+        with engine.begin() as conn:
+            conn.execute(text(create_target_ddl))
+
+    # 2. Setup Invalid Records Table (Centralized DLQ)
+    # This table does NOT get truncated every run; we want history of errors.
+    if not inspector.has_table(INVALID_TABLE, schema=SCHEMA):
+        create_invalid_ddl = f"""
+        CREATE TABLE {SCHEMA}.{INVALID_TABLE} (
+            id SERIAL PRIMARY KEY,
+            source_table TEXT,
+            raw_payload JSONB,
+            error_message TEXT,
+            _loaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        """
+        with engine.begin() as conn:
+            conn.execute(text(create_invalid_ddl))
+
+def validate_and_split(records, schema_model):
+    """
+    Splits records into 'valid' and 'invalid' buckets.
+    """
+    valid_records = []
+    invalid_records = []
+
+    for record in records:
+        try:
+            # Strict Validation
+            obj = schema_model(**record)
+            valid_records.append(obj.model_dump(mode='json')) 
+        except ValidationError as e:
+            # Capture the failure
+            invalid_entry = {
+                "raw_payload": record,
+                "error_message": str(e) # e.json() is also good but verbose
+            }
+            invalid_records.append(invalid_entry)
+            
+    return valid_records, invalid_records
+
+def bulk_insert_csv(engine, table_name, records, columns):
+    """
+    Generic helper for COPY commands.
+    columns: list of strings, e.g. ["data"] or ["source_table", "raw_payload", "error_message"]
+    """
+    if not records:
+        return
+
     output = io.StringIO()
-    df.to_csv(output, sep='\t', header=False, index=False, quotechar='"')
+    csv_writer = csv.writer(output, delimiter='\t', quotechar='"', quoting=csv.QUOTE_MINIMAL)
+
+    for row in records:
+        # row must be a list matching 'columns' order
+        # Ensure dicts/lists are dumped to JSON string for Postgres JSONB
+        formatted_row = []
+        for item in row:
+            if isinstance(item, (dict, list)):
+                formatted_row.append(json.dumps(item))
+            else:
+                formatted_row.append(item)
+        csv_writer.writerow(formatted_row)
+
     output.seek(0)
-    
+
+    raw_conn = engine.raw_connection()
     try:
-        cur.copy_expert(
-            f"COPY {schema}.{table_name} FROM STDIN WITH (FORMAT CSV, DELIMITER '\t', NULL '', QUOTE '\"')", 
-            output
-        )
-        conn.commit()
-        print(f"   -> Loaded {len(df)} rows into {schema}.{table_name}")
+        cursor = raw_conn.cursor()
+        cols_str = ",".join(columns)
+        sql = f"COPY {SCHEMA}.{table_name} ({cols_str}) FROM STDIN WITH (FORMAT CSV, DELIMITER '\t', QUOTE '\"')"
+        cursor.copy_expert(sql, output)
+        raw_conn.commit()
     except Exception as e:
-        conn.rollback()
-        print(f"   -> Error loading {table_name}: {e}")
+        raw_conn.rollback()
+        raise e
     finally:
-        cur.close()
-        conn.close()
+        cursor.close()
+        raw_conn.close()
+
+def load_file_to_table_bulk(engine, filepath, table_config):
+    table_name = table_config['table']
+    schema_model = table_config['schema']
+
+    try:
+        # 1. Read File
+        raw_records = []
+        with open(filepath, 'r', encoding='utf-8') as f:
+            # Detect format (JSON vs JSONL)
+            first_char = f.read(1)
+            f.seek(0)
+            
+            if first_char in ['[', '{']:
+                content = json.load(f)
+                if isinstance(content, dict) and "data" in content:
+                    raw_records = content["data"]
+                elif isinstance(content, list):
+                    raw_records = content
+            else:
+                for line in f:
+                    if line.strip():
+                        raw_records.append(json.loads(line))
+
+        if not raw_records:
+            logger.info(f"Skipping {table_name}: Empty.")
+            return
+
+        # 2. Prepare DB
+        prepare_tables(engine, table_name)
+
+        # 3. Validate and Split
+        logger.info(f"Validating {len(raw_records)} records for {table_name}...")
+        valid_batch, invalid_batch = validate_and_split(raw_records, schema_model)
+
+        # 4. Load VALID Data
+        if valid_batch:
+            # Format for CSV writer: [[json_data], [json_data]]
+            valid_rows = [[r] for r in valid_batch]
+            bulk_insert_csv(engine, table_name, valid_rows, columns=["data"])
+            logger.info(f"   -> Loaded {len(valid_batch)} VALID records to {SCHEMA}.{table_name}")
+
+        # 5. Load INVALID Data
+        if invalid_batch:
+            # Format for CSV writer: [[source, payload, error], ...]
+            invalid_rows = []
+            for item in invalid_batch:
+                invalid_rows.append([
+                    table_name,             # source_table
+                    item['raw_payload'],    # raw_payload
+                    item['error_message']   # error_message
+                ])
+            
+            bulk_insert_csv(engine, INVALID_TABLE, invalid_rows, columns=["source_table", "raw_payload", "error_message"])
+            logger.warning(f"   -> Moved {len(invalid_batch)} INVALID records to {SCHEMA}.{INVALID_TABLE}")
+
+    except Exception as e:
+        logger.error(f"Critical Failure processing {table_name}: {e}")
 
 def main():
-    print("Starting ELT Load Process...")
+    engine = get_engine()
+    base_dir = os.path.join(os.getcwd(), 'data', 'raw')
     
-    # Step 1: Ensure Schema Exists
-    create_schema_if_not_exists(engine, SCHEMA_NAME)
+    logger.info("--- Starting Quality-Controlled Ingestion ---")
     
-    # Step 2: Loop through files
-    for filename, table_name in files_to_load.items():
-        file_path = os.path.join(DATA_DIR, filename)
+    # Needs to match the keys in your schemas.py CONFIG_MAP
+    # Ensure schemas.py exports CONFIG_MAP
+    for filename, config in CONFIG_MAP.items():
+        file_path = os.path.join(base_dir, filename)
         
+        # Check JSON or JSONL
+        if not os.path.exists(file_path):
+            file_path += 'l' 
+            
         if os.path.exists(file_path):
-            try:
-                print(f"Processing {filename}...")
-                with open(file_path, 'r', encoding='utf-8') as f:
-                    content = json.load(f)
-                
-                # Handle "data": [...] wrapper versus direct [...] list
-                if isinstance(content, dict) and 'data' in content:
-                    records = content['data']
-                else:
-                    records = content
-
-                if not records:
-                    print(f"{filename} is empty, skipping.")
-                    continue
-
-                # Normalize JSON to Flat Table
-                df = pd.json_normalize(records)
-                
-                # Perform the load
-                fast_load_to_postgres(df, table_name, engine, SCHEMA_NAME)
-                
-            except Exception as e:
-                print(f"Failed to process {filename}: {e}")
+            load_file_to_table_bulk(engine, file_path, config)
         else:
-            print(f"File not found: {filename}")
-
-    print("Process Complete.")
+            logger.warning(f"File missing: {filename}")
 
 if __name__ == "__main__":
     main()

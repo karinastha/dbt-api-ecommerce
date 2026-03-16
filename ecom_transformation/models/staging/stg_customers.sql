@@ -5,8 +5,8 @@ WITH source AS (
 json_extraction AS (
     SELECT
         data->>'customer_id' as customer_id,
-        data->>'customer_unique_id' as customer_unique_id,
-        data->>'customer_zip_code_prefix' as customer_zip_code_prefix,
+        data->>'customerz_unique_id' as customer_unique_id,
+        data->>'customer_ip_code_prefix' as customer_zip_code_prefix,
         data->>'customer_city' as customer_city,
         data->>'customer_state' as customer_state
     FROM source

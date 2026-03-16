@@ -1,0 +1,67 @@
+version: 2
+
+# Documentation for custom data tests
+# These tests validate business rules that cannot be expressed with generic tests
+
+tests:
+  - name: assert_order_payments_match_order_totals
+    description: |
+      **Critical Business Rule Validation**
+      
+      **Purpose:** Ensures revenue integrity by validating that total payments 
+      received match the calculated order totals (items + freight).
+      
+      **Business Context:**
+      This test catches data quality issues that would result in:
+      - Revenue recognition errors
+      - Financial reporting discrepancies
+      - Customer billing disputes
+      
+      **Test Logic:**
+      1. Calculate expected total from fact_orders (total_order_price + total_freight_value)
+      2. Sum actual payments from fct_payments grouped by order_id
+      3. Flag orders where difference exceeds $1.00 (tolerates rounding)
+      
+      **Tolerance:** ±$1.00 to account for:
+      - Currency rounding differences
+      - Promotional adjustments applied at payment time
+      
+      **Failure Threshold:** WARN (logged but doesn't fail dbt run)
+      
+      **Remediation:**
+      - Investigate flagged orders in source systems
+      - May indicate payment gateway sync issues
+      - Could reveal installment calculation bugs
+      
+      **Frequency:** Runs on every dbt run (daily in production)
+    config:
+      severity: warn
+      tags: ['business_critical', 'revenue', 'data_quality']
+
+  - name: assert_valid_delivery_dates
+    description: |
+      **Logical Date Validation**
+      
+      **Purpose:** Validates order lifecycle timestamp sequences are logically consistent.
+      
+      **Business Context:**
+      Prevents impossible date progressions that would skew fulfillment metrics.
+      
+      **Test Rules:**
+      ✓ delivered_at >= purchase_at (can't deliver before ordered)
+      ✓ approved_at >= purchase_at (payment approval after purchase)
+      ✓ estimated_delivery_at >= purchase_at (promise date after order)
+      
+      **Common Failures:**
+      - Data entry errors in operational systems
+      - Timezone conversion bugs in ETL
+      - Clock skew between source systems
+      
+      **Failure Threshold:** ERROR (fails dbt run on violations)
+      
+      **Remediation:**
+      - Review violated records in raw.orders
+      - Coordinate with source system team to fix data
+      - May require backfill after source correction
+    config:
+      tags: ['data_quality', 'timestamps', 'logic_check']

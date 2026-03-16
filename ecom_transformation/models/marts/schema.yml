@@ -2,139 +2,282 @@ version: 2
 
 models:
   # DIMENSIONS
-  - name: dim_customers
-    description: "Customer dimension containing profile and location info. Includes MD5 surrogate key."
+  - name: dim_customer
+    description: |
+      **Customer Dimension Table**
+      
+      Contains deduplicated customer profile and geographic information.
+      Uses MD5 hash surrogate keys for slowly changing dimension support.
+      
+      **Business Purpose:** Enables customer segmentation by location and supports customer lifetime value analysis.
+      **Grain:** One row per unique customer
+      **Refresh:** Full refresh on each dbt run
     columns:
       - name: customer_key
-        description: "Surrogate Primary Key (MD5 of customer_id)"
+        description: "Surrogate Primary Key (MD5 hash of customer_id). Use this for joins to fact tables."
         tests:
           - unique
           - not_null
       - name: customer_id
-        description: "Natural Key from source system"
+        description: "Natural Key from source system. Original customer identifier from operational database."
         tests:
           - unique
           - not_null
+      - name: customer_unique_id
+        description: "CPF (Brazilian tax ID) hash. Allows tracking same customer across multiple IDs."
+      - name: customer_zip
+        description: "Brazilian postal code (CEP format)"
+      - name: customer_city
+        description: "City name in title case. Defaults to 'Unknown' if missing."
+      - name: customer_state
+        description: "Brazilian state abbreviation (2 letters, uppercase). e.g., SP, RJ, MG"
 
   - name: dim_date
-    description: "Date spine dimension for time-series analysis (2016-2020)."
+    description: |
+      **Date Dimension Table**
+      
+      Complete date spine covering operational period 2016-2020.
+      Includes an 'Unknown' row (date_key = -1) for handling missing dates.
+      
+      **Business Purpose:** Enables time-series analysis, trend reporting, and calendar-based aggregations.
+      **Grain:** One row per calendar day (plus one unknown row)
+      **Refresh:** Static - regenerated only when date range needs expansion
     columns:
       - name: date_key
-        description: "Integer date key (YYYYMMDD)"
+        description: "Integer date key in YYYYMMDD format (e.g., 20180531). Use -1 for unknown/missing dates."
         tests:
           - unique
           - not_null
+      - name: date
+        description: "Full date value (DATE type). NULL for unknown row."
+      - name: year
+        description: "4-digit year (e.g., 2018)"
+      - name: month
+        description: "Month number 1-12"
+      - name: day
+        description: "Day of month 1-31"
+      - name: timestamp
+        description: "Date cast as timestamp for join compatibility"
 
   - name: dim_order_status
-    description: "Lookup table for order statuses with derived lifecycle flags."
+    description: |
+      **Order Status Dimension**
+      
+      Reference table for all possible order lifecycle states.
+      Includes business flags for terminal states (delivered, canceled).
+      
+      **Business Purpose:** Enables order funnel analysis and status-based filtering.
+      **Grain:** One row per unique order status
+      **Values:** delivered, shipped, processing, canceled, approved, invoiced, etc.
     columns:
       - name: order_status_key
-        description: "Surrogate PK"
+        description: "Surrogate PK (MD5 hash of status_name)"
         tests:
           - unique
           - not_null
       - name: status_name
+        description: "Business-friendly status label (e.g., 'delivered', 'canceled')"
         tests:
           - unique
           - not_null
+      - name: is_completed
+        description: "Boolean flag: TRUE if order reached delivered state"
+      - name: is_canceled
+        description: "Boolean flag: TRUE if order was canceled"
 
-  - name: dim_payment_methods
-    description: "Lookup table for distinct payment types."
+  - name: dim_payment_method
+    description: |
+      **Payment Method Dimension**
+      
+      Lookup table for all payment types accepted by the platform.
+      
+      **Business Purpose:** Enables payment preference analysis and conversion rate optimization.
+      **Grain:** One row per unique payment method
+      **Values:** credit_card, boleto, voucher, debit_card, etc.
     columns:
       - name: payment_method_key
-        description: "Surrogate PK"
+        description: "Surrogate PK (MD5 hash of payment_type)"
         tests:
           - unique
           - not_null
+      - name: payment_type
+        description: "Payment method name (e.g., 'credit_card', 'boleto', 'voucher')"
 
   - name: dim_product
-    description: "Product dimension containing categories and physical attributes."
+    description: |
+      **Product Dimension**
+      
+      Contains product master data including categories, dimensions, and media counts.
+      Derived volume calculation (length × height × width) for shipping analysis.
+      
+      **Business Purpose:** Enables product performance analysis, category trends, and shipping cost modeling.
+      **Grain:** One row per unique product SKU
+      **Refresh:** SCD Type 1 - current state only
     columns:
       - name: product_key
-        description: "Surrogate PK (MD5)"
+        description: "Surrogate PK (MD5 hash of product_id). Use for joins to fact tables."
         tests:
           - unique
           - not_null
       - name: product_id
-        description: "Natural Key"
+        description: "Natural Key. Original SKU from product catalog."
         tests:
           - unique
           - not_null
+      - name: product_category
+        description: "English category name. Defaults to 'Uncategorized' if missing."
+      - name: product_description_length
+        description: "Character count of product description. Indicates listing quality."
+      - name: product_photos_qty
+        description: "Number of product images. Higher counts correlate with conversion."
+      - name: product_weight_g
+        description: "Product weight in grams. Used for shipping cost calculations."
+      - name: volume_cm3
+        description: "Calculated volume (length × height × width in cm³). Used for packaging optimization."
 
-  - name: dim_review_details
-    description: "Dimension containing the text content and sentiment of reviews (1:1 with Fact Reviews)."
+  - name: dim_review_detail
+    description: |
+      **Review Details Dimension**
+      
+      Contains review text content and derived sentiment classification.
+      Separated from fact table to reduce duplication of large text fields.
+      
+      **Business Purpose:** Enables sentiment analysis and review quality metrics.
+      **Grain:** One row per review (1:1 with fct_reviews)
+      **Sentiment Rules:** Positive (score 4-5), Neutral (score 3), Negative (score 1-2)
     columns:
       - name: review_detail_key
-        description: "Surrogate PK"
+        description: "Surrogate PK (matches review_id in fct_reviews)"
         tests:
           - unique
           - not_null
+      - name: review_comment_title
+        description: "Short review headline/summary provided by customer"
+      - name: review_comment_message
+        description: "Full review text. May be NULL if customer didn't provide written feedback."
       - name: sentiment
-        description: "Derived sentiment based on score"
+        description: "Derived sentiment category: Positive (4-5★), Neutral (3★), Negative (1-2★)"
         tests:
           - accepted_values:
               values: ['Positive', 'Neutral', 'Negative']
 
   - name: dim_seller
-    description: "Seller dimension containing location data."
+    description: |
+      **Seller Dimension**
+      
+      Marketplace seller/vendor master data including geographic location.
+      
+      **Business Purpose:** Enables seller performance analysis, regional fulfillment optimization.
+      **Grain:** One row per unique seller
+      **Note:** Uses natural key (seller_id) as PK since no SCD tracking required
     columns:
       - name: seller_id
-        description: "Natural Key (Acts as PK here)"
+        description: "Natural Key acting as PK. Original seller identifier from vendor management system."
         tests:
           - unique
           - not_null
+      - name: seller_key
+        description: "Surrogate key (MD5 hash of seller_id). Kept for consistency with dimensional model pattern."
+      - name: seller_zip
+        description: "Seller warehouse/fulfillment location postal code"
+      - name: seller_city
+        description: "Seller city name in title case"
+      - name: seller_state
+        description: "Brazilian state abbreviation (2 letters, uppercase)"
 
 
   # FACTS
   - name: fact_orders
-    description: "Order Header fact table. Contains aggregated totals and cycle-time metrics."
+    description: |
+      **Order Header Fact Table**
+      
+      Core transactional fact table tracking order lifecycle from purchase to delivery.
+      Pre-aggregated totals from order_items to avoid double-counting.
+      
+      **Business Purpose:** Primary table for order volume, revenue, and fulfillment KPIs.
+      **Grain:** One row per order
+      **Metrics:** Total order value, shipping costs, fulfillment cycle times
+      **Update Pattern:** Incremental (new/updated orders only)
     columns:
       - name: order_key
-        description: "Surrogate PK"
+        description: "Surrogate PK (MD5 hash of order_id). Use for fact-to-fact joins."
         tests:
           - unique
           - not_null
       - name: order_id
+        description: "Natural key. Original order number from transactional system."
         tests:
           - unique
           - not_null
       
       # Foreign Keys
       - name: customer_key
+        description: "FK to dim_customers. Links to customer who placed the order."
         tests:
           - not_null
           - relationships:
-              to: ref('dim_customers')
+              to: ref('dim_customer')
               field: customer_key
       - name: order_status_key
+        description: "FK to dim_order_status. Current order lifecycle state."
         tests:
           - relationships:
               to: ref('dim_order_status')
               field: order_status_key
       - name: order_purchase_timestamp_key
+        description: "FK to dim_date. Date customer initiated purchase (YYYYMMDD). -1 if missing."
         tests:
           - relationships:
               to: ref('dim_date')
               field: date_key
+      - name: order_approved_at_key
+        description: "FK to dim_date. Date payment was approved (YYYYMMDD). -1 if not yet approved."
+      - name: order_delivered_customer_date_key
+        description: "FK to dim_date. Date order was delivered to customer (YYYYMMDD). -1 if not delivered."
+      - name: order_estimated_delivery_date_key
+        description: "FK to dim_date. Promised delivery date (YYYYMMDD). -1 if missing."
+      
+      # Metrics
+      - name: time_to_approve_hours
+        description: "Hours from purchase to payment approval. 0 if approved instantly or not approved."
+      - name: days_to_ship
+        description: "Days from purchase to actual delivery. Measures total fulfillment cycle time."
+      - name: actual_vs_estimated_difference
+        description: "Days difference: estimated delivery - actual delivery. Positive means early, negative means late."
+      - name: total_order_price
+        description: "Sum of all item prices (excluding freight). Gross merchandise value."
+      - name: total_freight_value
+        description: "Sum of shipping charges. Total logistics cost passed to customer."
 
   - name: fact_order_items
-    description: "Line-item fact table. Granularity: One row per item in an order."
+    description: |
+      **Order Line Item Fact Table**
+      
+      Detailed transaction fact capturing individual products within each order.
+      Links to product and seller dimensions for product-level analytics.
+      
+      **Business Purpose:** Enables product mix analysis, seller performance, cross-sell/upsell insights.
+      **Grain:** One row per product per order (line item level)
+      **Metrics:** Item price, freight allocation, order sequence
+      **Aggregation Note:** Roll up to fact_orders for order-level metrics
     columns:
       - name: order_item_sk
-        description: "Surrogate PK (MD5 of Order + Item ID)"
+        description: "Surrogate PK (MD5 hash of order_id || order_item_id). Ensures uniqueness across system."
         tests:
           - unique
           - not_null
       
       # Foreign Keys
       - name: order_key
+        description: "FK to fact_orders. Links line item to parent order header. Enables drill-down analysis."
         tests:
           - not_null
           - relationships:
               to: ref('fact_orders')
-              field: order_key  # Pointing to the Key in the parent table
+              field: order_key
 
       - name: product_key
+        description: "FK to dim_product. Identifies which product was purchased."
         tests:
           - not_null
           - relationships:
@@ -142,49 +285,97 @@ models:
               field: product_key
 
       - name: seller_key
+        description: "FK to dim_seller. Identifies which seller fulfilled this item."
         tests:
           - not_null
           - relationships:
               to: ref('dim_seller')
               field: seller_key
 
-      # 2. Keep the Natural Keys for debugging, but you usually don't need relationship tests here
-      #    unless you are paranoid about hash collisions (which is rare with MD5).
+      # Natural Keys (audit trail)
       - name: order_id
-        description: "Natural key kept for debugging/audit purposes"
+        description: "Natural order key. Kept for auditing and troubleshooting hash collisions."
       - name: product_id
+        description: "Natural product key. Original SKU for debugging."
       - name: seller_id
+        description: "Natural seller key. Original vendor ID for debugging."
+      - name: order_item_id
+        description: "Sequential line number within order (1, 2, 3...). Not globally unique."
+      
+      # Metrics
+      - name: price
+        description: "Unit price of this item (excludes freight). Revenue attributable to this line item."
+      - name: freight_value
+        description: "Shipping cost allocated to this item. May be $0 if bundled with other items."
+      - name: shipping_limit_date
+        description: "Latest date seller must ship item to meet delivery promise."
 
-  - name: fct_payements
-    # Note: Ensure your filename matches this (you had a typo 'payements' in your prompt)
-    description: "Transactional fact table for payments. Granularity: One row per payment attempt."
+  - name: fct_payments
+    description: |
+      **Payment Transactions Fact Table**
+      
+      Captures all payment attempts/installments for orders.
+      Multiple rows per order possible due to installment plans or split payments.
+      
+      **Business Purpose:** Payment method analysis, installment behavior, revenue recognition.
+      **Grain:** One row per payment transaction/installment
+      **Business Rules:** Sum of payment_value per order must equal total_order_price + freight
+      **Data Quality:** Custom test validates payment totals match order totals (±$1 tolerance)
     columns:
       - name: payment_sk
-        description: "Surrogate PK"
+        description: "Surrogate PK (MD5 hash of order_id || payment_sequential). Unique identifier for this payment."
         tests:
           - unique
           - not_null
       - name: order_id
+        description: "FK to fact_orders. Links payment to parent order."
         tests:
           - relationships:
               to: ref('fact_orders')
               field: order_id
+      - name: payment_sequential
+        description: "Installment number (1, 2, 3...). Sequential counter for multi-installment orders."
+      - name: payment_type
+        description: "Payment method used (credit_card, boleto, etc.). Raw value before dimension lookup."
+      - name: payment_installments
+        description: "Number of installments for this payment. 1 = paid in full, >1 = monthly installments."
+      - name: payment_value
+        description: "Monetary value of this payment/installment. Sum across order_id = total order cost."
 
   - name: fct_reviews
-    description: "Fact table for review scores and response times."
+    description: |
+      **Customer Reviews Fact Table**
+      
+      Captures customer satisfaction ratings and review timing.
+      Linked to dim_review_details for actual review text content.
+      
+      **Business Purpose:** Customer satisfaction tracking, NPS calculation, review funnel analysis.
+      **Grain:** One row per customer review
+      **Coverage:** Not all orders have reviews (optional customer action)
+      **Metrics:** Review score (1-5 stars), response timing
     columns:
       - name: review_id
-        description: "Natural Key acting as PK"
+        description: "Natural Key acting as PK. Unique review identifier from review system."
         tests:
           - unique
           - not_null
       - name: review_creation_date_key
+        description: "FK to dim_date. Date customer submitted review (YYYYMMDD)."
         tests:
           - relationships:
               to: ref('dim_date')
               field: date_key
       - name: order_id
+        description: "FK to fact_orders. Links review to the order being reviewed."
         tests:
           - relationships:
               to: ref('fact_orders')
               field: order_id
+      - name: review_detail_key
+        description: "FK to dim_review_details. Links to review text and sentiment."
+      - name: review_score
+        description: "Customer rating 1-5 stars. 5 = excellent, 1 = poor."
+      - name: review_answer_timestamp
+        description: "Date/time seller responded to review. NULL if no response yet."
+      - name: days_to_review
+        description: "Days between order delivery and review creation. Measures review recency."

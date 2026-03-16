@@ -1,0 +1,139 @@
+-- Create database schemas
+CREATE SCHEMA IF NOT EXISTS raw;
+CREATE SCHEMA IF NOT EXISTS staging;
+CREATE SCHEMA IF NOT EXISTS marts;
+CREATE SCHEMA IF NOT EXISTS invalid;
+
+-- Create raw schema tables
+CREATE TABLE IF NOT EXISTS raw.products (
+    id SERIAL PRIMARY KEY,
+    product_id VARCHAR(255) NOT NULL,
+    product_category_name TEXT,
+    product_category_name_english TEXT,
+    product_name_length INTEGER,
+    product_description_length INTEGER,
+    product_photos_qty INTEGER,
+    product_weight_g FLOAT,
+    product_length_cm FLOAT,
+    product_height_cm FLOAT,
+    product_width_cm FLOAT,
+    loaded_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    source_file VARCHAR(500),
+    raw_data JSONB
+);
+
+CREATE TABLE IF NOT EXISTS raw.customers (
+    id SERIAL PRIMARY KEY,
+    customer_id VARCHAR(255) NOT NULL,
+    customer_unique_id VARCHAR(255),
+    customer_zip_code_prefix VARCHAR(50),
+    customer_city VARCHAR(255),
+    customer_state VARCHAR(50),
+    loaded_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    source_file VARCHAR(500),
+    raw_data JSONB
+);
+
+CREATE TABLE IF NOT EXISTS raw.sellers (
+    id SERIAL PRIMARY KEY,
+    seller_id VARCHAR(255) NOT NULL,
+    seller_zip_code_prefix VARCHAR(50),
+    seller_city VARCHAR(255),
+    seller_state VARCHAR(50),
+    loaded_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    source_file VARCHAR(500),
+    raw_data JSONB
+);
+
+CREATE TABLE IF NOT EXISTS raw.orders (
+    id SERIAL PRIMARY KEY,
+    order_id VARCHAR(255) NOT NULL,
+    customer_id VARCHAR(255),
+    order_status VARCHAR(50),
+    order_purchase_timestamp TEXT,
+    order_approved_at TEXT,
+    order_delivered_carrier_date TEXT,
+    order_delivered_customer_date TEXT,
+    order_estimated_delivery_date TEXT,
+    loaded_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    source_file VARCHAR(500),
+    raw_data JSONB
+);
+
+CREATE TABLE IF NOT EXISTS raw.order_reviews (
+    id SERIAL PRIMARY KEY,
+    review_id VARCHAR(255) NOT NULL,
+    order_id VARCHAR(255),
+    review_score INTEGER,
+    review_comment_title TEXT,
+    review_comment_message TEXT,
+    review_creation_date TEXT,
+    review_answer_timestamp TEXT,
+    loaded_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    source_file VARCHAR(500),
+    raw_data JSONB
+);
+
+CREATE TABLE IF NOT EXISTS raw.order_payments (
+    id SERIAL PRIMARY KEY,
+    order_id VARCHAR(255) NOT NULL,
+    payment_sequential INTEGER,
+    payment_type VARCHAR(100),
+    payment_installments INTEGER,
+    payment_value FLOAT,
+    loaded_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    source_file VARCHAR(500),
+    raw_data JSONB
+);
+
+CREATE TABLE IF NOT EXISTS raw.order_items (
+    id SERIAL PRIMARY KEY,
+    order_id VARCHAR(255) NOT NULL,
+    order_item_id INTEGER,
+    product_id VARCHAR(255),
+    seller_id VARCHAR(255),
+    shipping_limit_date TEXT,
+    price FLOAT,
+    freight_value FLOAT,
+    loaded_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    source_file VARCHAR(500),
+    raw_data JSONB
+);
+
+-- Create loaded files tracking table
+CREATE TABLE IF NOT EXISTS raw.loaded_files (
+    id SERIAL PRIMARY KEY,
+    file_path VARCHAR(500) UNIQUE NOT NULL,
+    endpoint VARCHAR(255) NOT NULL,
+    loaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    record_count INTEGER
+);
+
+-- Create invalid data tracking table
+CREATE TABLE IF NOT EXISTS invalid.validation_failures (
+    id SERIAL PRIMARY KEY,
+    source_table VARCHAR(255) NOT NULL,
+    source_endpoint VARCHAR(255),
+    record_data JSONB NOT NULL,
+    failure_reason TEXT NOT NULL,
+    failed_rule VARCHAR(255),
+    ingestion_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_validation_failures_source ON invalid.validation_failures(source_table);
+CREATE INDEX IF NOT EXISTS idx_validation_failures_timestamp ON invalid.validation_failures(ingestion_timestamp);
+CREATE INDEX IF NOT EXISTS idx_validation_failures_rule ON invalid.validation_failures(failed_rule);
+
+-- Create audit log table
+CREATE TABLE IF NOT EXISTS invalid.audit_log (
+    id SERIAL PRIMARY KEY,
+    model_name VARCHAR(255) NOT NULL,
+    run_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    rows_affected INTEGER,
+    status VARCHAR(50),
+    error_message TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_log_model ON invalid.audit_log(model_name);
+CREATE INDEX IF NOT EXISTS idx_audit_log_timestamp ON invalid.audit_log(run_timestamp);

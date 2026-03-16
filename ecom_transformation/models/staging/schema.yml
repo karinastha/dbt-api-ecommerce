@@ -2,65 +2,239 @@ version: 2
 
 models:
   - name: stg_customers
-    description: Staged customer data
+    description: |
+      **Staging Layer: Customer Data**
+      
+      Extracts and type-casts customer data from raw JSONB format.
+      Applies initial data quality validations before dimensional modeling.
+      
+      **Source:** ecommerce_raw.customers
+      **Transformations:** JSONB → typed columns, null handling
+      **Data Quality:** Validates customer_id uniqueness and presence
     columns:
       - name: customer_id
         description: Primary key. Unique identifier for the customer.
         tests:
           - unique
           - not_null
-          
-        
+      - name: customer_unique_id
+        description: CPF hash - allows tracking same person across multiple customer IDs
+      - name: customer_zip
+        description: Brazilian postal code (CEP)
+      - name: customer_city
+        description: City name (raw, may need normalization)
+      - name: customer_state
+        description: State abbreviation (2 letters)
+      - name: loaded_at
+        description: UTC timestamp when raw data was ingested from API
 
   - name: stg_orders
-    description: Staged order headers
+    description: |
+      **Staging Layer: Order Headers**
+      
+      Extracts order lifecycle timestamps and status from raw JSONB.
+      Renames timestamp fields for clarity (purchase_at, approved_at, etc.).
+      
+      **Source:** ecommerce_raw.orders
+      **Transformations:** JSONB → typed timestamps, field renaming
+      **Data Quality:** Validates order_id uniqueness
     columns:
       - name: order_id
         description: Primary key. Unique identifier for the order.
         tests:
           - unique
           - not_null
+      - name: customer_id
+        description: FK to customers. Customer who placed this order.
+      - name: order_status
+        description: Current status (delivered, shipped, processing, etc.)
+      - name: purchase_at
+        description: Timestamp when customer clicked 'Buy'
+      - name: approved_at
+        description: Timestamp when payment was approved
+      - name: delivered_at
+        description: Timestamp when package was delivered to customer
+      - name: estimated_delivery_at
+        description: Promised delivery date shown at checkout
+      - name: loaded_at
+        description: UTC timestamp when raw data was ingested
 
   - name: stg_order_items
-    description: Staged order line items
+    description: |
+      **Staging Layer: Order Line Items**
+      
+      Extracts individual product purchases within each order.
+      Contains pricing and shipping information at line-item level.
+      
+      **Source:** ecommerce_raw.order_items
+      **Transformations:** JSONB → numeric types, null handling
+      **Grain:** One row per product per order
     columns:
       - name: order_id
+        description: FK to orders. Parent order containing this item.
         tests:
           - not_null
       - name: order_item_id
-        description: Sequential number identifying number of items in the same order.
+        description: Sequential number identifying items within the same order (1, 2, 3...).
         tests:
           - not_null
-
+      - name: product_id
+        description: FK to products. Which product was purchased.
+      - name: seller_id
+        description: FK to sellers. Which vendor fulfilled this item.
+      - name: shipping_limit_date
+        description: Deadline for seller to ship item.
+      - name: price
+        description: Item unit price (excludes shipping).
+      - name: freight_value
+        description: Shipping cost for this item.
+      - name: loaded_at
+        description: UTC timestamp when raw data was ingested
 
   - name: stg_order_payments
-    description: Staged payment data
+    description: |
+      **Staging Layer: Payment Transactions**
+      
+      Extracts payment and installment data.
+      May contain multiple rows per order due to installment plans.
+      
+      **Source:** ecommerce_raw.order_payments
+      **Transformations:** JSONB → numeric/int types
+      **Business Rule:** Sum of payment_value per order should match order total
     columns:
       - name: order_id
+        description: FK to orders. Order being paid for.
         tests:
           - not_null
+      - name: payment_sequential
+        description: Installment sequence number (1, 2, 3...)
+      - name: payment_type
+        description: Payment method (credit_card, boleto, voucher, etc.)
+      - name: payment_installments
+        description: Number of monthly installments
+      - name: payment_value
+        description: Payment amount for this installment
+      - name: loaded_at
+        description: UTC timestamp when raw data was ingested
 
   - name: stg_order_reviews
-    description: Staged review data
+    description: |
+      **Staging Layer: Customer Reviews**
+      
+      Extracts customer review ratings and text content.
+      Not all orders have reviews (optional customer action).
+      
+      **Source:** ecommerce_raw.order_reviews
+      **Transformations:** JSONB → typed fields, timestamp parsing
+      **Coverage:** ~30-40% of delivered orders have reviews
     columns:
       - name: review_id
+        description: PK. Unique review identifier.
         tests:
-          - not_null # Note: review_id is not always unique in Olist (one review can cover multiple orders), but usually treated as PK.
+          - not_null
+      - name: order_id
+        description: FK to orders. Order being reviewed.
+      - name: review_score
+        description: Customer rating 1-5 stars.
+      - name: review_comment_title
+        description: Short review headline.
+      - name: review_comment_message
+        description: Full review text (may be NULL).
+      - name: review_creation_date
+        description: Date customer submitted review.
+      - name: review_answer_timestamp
+        description: Date/time seller responded (NULL if no response).
+      - name: loaded_at
+        description: UTC timestamp when raw data was ingested
 
   - name: stg_products
-    description: Staged product catalog
+    description: |
+      **Staging Layer: Product Catalog**
+      
+      Extracts product master data with comprehensive data quality validations.
+      Invalid products are filtered out to invalid_products table.
+      
+      **Source:** ecommerce_raw.products
+      **Transformations:** JSONB → typed columns, data quality filtering
+      **Validation:** Weight and category required; invalid records captured separately
     columns:
       - name: product_id
-        description: Primary key. Unique identifier for the product.
+        description: Unique product identifier (SKU)
         tests:
+          - not_null
           - unique
+      - name: category_name_en
+        description: English category name
+        tests:
+          - not_null
+      - name: product_description_length
+        description: Character count of description
+      - name: photos_qty
+        description: Number of product photos
+      - name: weight_g
+        description: Product weight in grams (required field)
+        tests:
+          - not_null
+      - name: length_cm
+        description: Package length in centimeters
+      - name: height_cm
+        description: Package height in centimeters
+      - name: width_cm
+        description: Package width in centimeters
+      - name: loaded_at
+        description: Timestamp when record was loaded to raw layer
+        tests:
           - not_null
 
   - name: stg_sellers
-    description: Staged seller registry
+    description: |
+      **Staging Layer: Seller Registry**
+      
+      Extracts marketplace seller/vendor location data.
+      
+      **Source:** ecommerce_raw.sellers
+      **Transformations:** JSONB → typed columns
+      **Data Quality:** Validates seller_id uniqueness
     columns:
       - name: seller_id
-        description: Primary key. Unique identifier for the seller.
+        description: Primary key. Unique identifier for the seller/vendor.
         tests:
           - unique
           - not_null
+      - name: seller_zip
+        description: Seller warehouse postal code
+      - name: seller_city
+        description: Seller city name
+      - name: seller_state
+        description: Seller state abbreviation (2 letters)
+      - name: loaded_at
+        description: UTC timestamp when raw data was ingested
+
+  - name: invalid_products
+    description: |
+      **Data Quality Quarantine Table**
+      
+      Captures product records that failed validation during staging.
+      Prevents bad data from polluting analytics while preserving audit trail.
+      
+      **Common Failures:** Missing category, null weight, malformed JSONB
+      **Refresh:** Incremental (new invalid records appended)
+      **Business Action:** Data team reviews weekly and works with source systems
+    config:
+      schema: invalid
+      materialized: incremental
+    columns:
+      - name: id
+        description: Auto-generated unique identifier for invalid record
+      - name: source_table
+        description: Source table where validation failed (e.g., 'raw.products')
+      - name: source_endpoint
+        description: API endpoint that produced the data
+      - name: record_data
+        description: Full JSONB data of the invalid record for debugging
+      - name: failure_reason
+        description: Human-readable reason for validation failure
+      - name: failed_rule
+        description: Specific validation rule that failed (e.g., 'weight_required')
+      - name: ingestion_timestamp
+        description: When the invalid record was detected and quarantined

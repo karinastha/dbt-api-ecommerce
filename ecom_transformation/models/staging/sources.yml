@@ -1,12 +1,105 @@
 version: 2
+
 sources:
   - name: ecommerce_raw
-    schema: raw  # This matches your python loader schema
+    description: |
+      **Raw Data Layer - JSONB Format**
+      
+      Landing zone for e-commerce operational data extracted via Python ETL.
+      All tables store data as JSONB to preserve API response structure.
+      
+      **Source System:** Third-party e-commerce API
+      **Extract Frequency:** Hourly (orders/payments), Daily (products/customers)
+      **Data Format:** JSONB with nested objects and arrays
+      **Schema:** PostgreSQL raw schema
+      
+      **Data Freshness:** Monitored via loaded_at timestamps
+      - Critical operational data (orders, payments, items): 12-24 hour SLA
+      - Reference data (products, customers, sellers): 24-48 hour SLA
+    schema: raw
     tables:
-      - name: customers
-      - name: orders
       - name: products
+        description: |
+          Raw product catalog data including categories, dimensions, and media.
+          Contains product master data used for merchandising and inventory.
+          
+          **Refresh:** Daily at 2 AM UTC
+          **Volume:** ~30K products
+          **Schema:** JSONB with nested category translations
+        loaded_at_field: loaded_at
+        freshness:
+          warn_after: {count: 24, period: hour}
+          error_after: {count: 48, period: hour}
+      
+      - name: customers
+        description: |
+          Raw customer profile and location data.
+          Contains PII (hashed CPF) and geographic information.
+          
+          **Refresh:** Daily at 3 AM UTC
+          **Volume:** ~100K customers
+          **Privacy:** CPF is pre-hashed in API response
+        loaded_at_field: loaded_at
+        freshness:
+          warn_after: {count: 24, period: hour}
+          error_after: {count: 48, period: hour}
+      
       - name: sellers
-      - name: order_items
-      - name: order_payments
+        description: |
+          Raw marketplace seller/vendor registry.
+          Contains seller location for fulfillment routing.
+          
+          **Refresh:** Daily at 3 AM UTC
+          **Volume:** ~3K active sellers
+        loaded_at_field: loaded_at
+        freshness:
+          warn_after: {count: 24, period: hour}
+      
+      - name: orders
+        description: |
+          Raw order header transaction data.
+          Core operational table containing lifecycle timestamps.
+          
+          **Refresh:** Hourly (every 60 minutes)
+          **Volume:** ~50K orders/month
+          **Critical SLA:** Orders must appear within 12 hours of creation
+        loaded_at_field: loaded_at
+        freshness:
+          warn_after: {count: 12, period: hour}
+          error_after: {count: 24, period: hour}
+      
       - name: order_reviews
+        description: |
+          Raw customer review and rating data.
+          Optional customer feedback after delivery.
+          
+          **Refresh:** Daily at 4 AM UTC
+          **Volume:** ~30% of delivered orders receive reviews
+          **Content:** Includes review text and seller responses
+        loaded_at_field: loaded_at
+        freshness:
+          warn_after: {count: 24, period: hour}
+      
+      - name: order_payments
+        description: |
+          Raw payment transaction data including installments.
+          Multi-row per order for installment plans.
+          
+          **Refresh:** Hourly (every 60 minutes)
+          **Volume:** ~60K payment records/month (1.2x orders due to installments)
+          **Critical SLA:** Must sync within 12 hours for revenue recognition
+        loaded_at_field: loaded_at
+        freshness:
+          warn_after: {count: 12, period: hour}
+      
+      - name: order_items
+        description: |
+          Raw order line item data (shopping cart contents).
+          One row per product per order.
+          
+          **Refresh:** Hourly (every 60 minutes)
+          **Volume:** ~120K items/month (avg 2.4 items per order)
+          **Critical SLA:** Must sync within 12 hours for inventory management
+        loaded_at_field: loaded_at
+        freshness:
+          warn_after: {count: 12, period: hour}

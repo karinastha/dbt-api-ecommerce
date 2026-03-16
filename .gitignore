@@ -1,0 +1,31 @@
+# Environment variables (sensitive credentials)
+.env
+*.env
+
+# Python virtual environments
+env/
+.venv/
+venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyc
+
+# Logs
+logs/
+*.log
+
+# dbt target (compiled artifacts, not source)
+ecom_transformation/target/
+
+# dbt packages (installed, not source)
+ecom_transformation/dbt_packages/
+
+# VS Code settings
+.vscode/
+
+# OS files
+.DS_Store
+Thumbs.db
